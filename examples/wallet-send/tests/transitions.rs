@@ -12,9 +12,11 @@ use common::*;
 use wallet_send::domain::{SendResponse, SubmittedTx, Utxo};
 use wallet_send::node::{NodeAction, NodeState, RpcRequest, RpcStatus};
 use wallet_send::state::{MEMPOOL_MAX_SCAN_POSITIONS, ProveRequest};
+use wallet_send::wallet_send::WalletSendAction;
 
 fn start(f: &mut Fixture, rpc_id: wallet_send::domain::RpcId) -> causet::DispatchOutcome {
-    f.node.dispatch(&f.mount, NodeAction::Start { rpc_id })
+    f.node
+        .dispatch(&f.wallet, WalletSendAction::Start { rpc_id })
 }
 
 fn persisted(
@@ -25,8 +27,10 @@ fn persisted(
     ),
 ) -> causet::DispatchOutcome {
     let (request, result) = action;
-    f.node
-        .dispatch(&f.mount, NodeAction::PersistedPage { request, result })
+    f.node.dispatch(
+        &f.wallet,
+        WalletSendAction::PersistedPage { request, result },
+    )
 }
 
 fn last_prove(f: &Fixture) -> Option<ProveRequest> {
@@ -300,12 +304,12 @@ fn late_prepared_result_clears_correlation_without_dispatching_children() {
         inputs: Vec::new(),
         outputs: Vec::new(),
     };
-    let proved = NodeAction::Proved {
+    let proved = WalletSendAction::Proved {
         request_id: request.request_id,
         rpc_id: rpc_id(),
         result: Ok(tx),
     };
-    assert_eq!(f.node.dispatch(&f.mount, proved), Executed);
+    assert_eq!(f.node.dispatch(&f.wallet, proved), Executed);
     assert!(!f.node.state().wallet_send.has_work(rpc_id()));
     assert_eq!(f.node.state().mempool, mempool);
     assert!(f.node.state().rpc.is_empty());
@@ -347,12 +351,12 @@ fn start_stage_rejection_forgets_wallet_spend_hydration() {
             .is_proving(rpc_id(), request.request_id)
     );
 
-    let rejected = NodeAction::Proved {
+    let rejected = WalletSendAction::Proved {
         request_id: request.request_id,
         rpc_id: rpc_id(),
         result: Err("prover queue unavailable".to_owned()),
     };
-    assert_eq!(f.node.dispatch(&f.mount, rejected), Executed);
+    assert_eq!(f.node.dispatch(&f.wallet, rejected), Executed);
     assert!(f.node.state().ledger.forgotten(rpc_id()));
     assert!(!f.node.state().wallet_send.has_work(rpc_id()));
     assert!(!f.node.state().rpc.contains_key(&rpc_id()));

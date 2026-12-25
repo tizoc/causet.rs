@@ -15,6 +15,7 @@ use wallet_send::partial_ledger::{
     Job, JobId, JobPhase, RETRY_COOLDOWN, Stage, Stored, Target, VerifyDone,
 };
 use wallet_send::peers::{LinkEvent, PeerId, REQUEST_TIMEOUT, WireAnswer};
+use wallet_send::wallet_send::WalletSendAction;
 
 fn setup(amounts: &[u64]) -> (Fixture, Ledger) {
     let mut f = fixture(state_with_pending_request());
@@ -139,16 +140,15 @@ fn a_probe_hydrates_the_send_which_is_tried_again_once_both_stores_are_done() {
             ack_cache(&mut f, true);
         }
         assert_eq!(f.rec.get().collects.len(), 2, "tried again");
-        let hydration_deadline = |a: &wallet_send::node::Awaited| {
-            matches!(a.answer, wallet_send::node::Answer::Hydration(_))
-        };
-        assert!(!f.node.state().deadlines.values().any(hydration_deadline));
+        assert!(f.node.state().deadlines.is_empty());
 
         // One probe per send: still short of funds, it is rejected.
         let request = f.rec.get().collects[1].request.clone();
         let result = page(&request, Vec::new(), 0, 0, true);
-        f.node
-            .dispatch(&f.mount, NodeAction::PersistedPage { request, result });
+        f.node.dispatch(
+            &f.wallet,
+            WalletSendAction::PersistedPage { request, result },
+        );
         assert_eq!(f.rec.get().sends.len(), 0);
         let responses = f.rec.get().responses.clone();
         assert_eq!(responses.len(), 1);
@@ -214,9 +214,9 @@ fn another_start_waits_for_the_probe() {
     let (mut f, _) = setup(&[30]);
     f.connect(2, f.node.state().chain_root);
     f.reach_hydration();
-    let start = NodeAction::Start { rpc_id: rpc_id() };
+    let start = WalletSendAction::Start { rpc_id: rpc_id() };
     assert_eq!(
-        f.node.dispatch(&f.mount, start),
+        f.node.dispatch(&f.wallet, start),
         causet::DispatchOutcome::Disabled
     );
     assert_eq!(f.rec.get().collects.len(), 1);
@@ -411,8 +411,10 @@ fn an_unseeded_wallet_waits_and_a_seeded_one_rejects() {
     );
     let request = f.rec.get().collects[1].request.clone();
     let result = page(&request, Vec::new(), 0, 0, true);
-    f.node
-        .dispatch(&f.mount, NodeAction::PersistedPage { request, result });
+    f.node.dispatch(
+        &f.wallet,
+        WalletSendAction::PersistedPage { request, result },
+    );
     let responses = f.rec.get().responses.clone();
     assert!(
         responses[0]
@@ -424,6 +426,7 @@ fn an_unseeded_wallet_waits_and_a_seeded_one_rejects() {
     );
     assert!(f.node.state().ledger.forgotten(rpc_id()));
     assert!(f.node.state().deadlines.is_empty());
+    assert_eq!(f.node.state().wallet_send.awaited().count(), 0);
 }
 
 /// Regression: a store acknowledgement names its hydration. One of a
@@ -475,7 +478,8 @@ fn a_lost_verification_does_not_hold_its_peer_after_the_send_ends() {
     assert!(matches!(phase, JobPhase::VerifyPending { .. }));
 
     // The verifier never answers; the send times out.
-    f.clock.advance(ns(wallet_send::node::ANSWER_TIMEOUT));
+    f.clock
+        .advance(ns(wallet_send::wallet_send::ANSWER_TIMEOUT));
     f.node.fire_timers();
     f.deliver_all();
     assert_eq!(f.rec.get().responses.len(), 1);
@@ -506,8 +510,10 @@ fn a_failed_partial_write_can_be_probed_again() {
     let next = f.rec.get().collects.last().unwrap().request.clone();
     let result = page(&next, Vec::new(), 0, 0, true);
     let request = next;
-    f.node
-        .dispatch(&f.mount, NodeAction::PersistedPage { request, result });
+    f.node.dispatch(
+        &f.wallet,
+        WalletSendAction::PersistedPage { request, result },
+    );
     let responses = f.rec.get().responses.clone();
     assert_eq!(responses.len(), 1, "{responses:?}");
     assert_eq!(f.rec.get().sends.len(), 1, "probed again at the same root");

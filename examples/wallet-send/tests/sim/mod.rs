@@ -18,10 +18,11 @@ use causet_test::{InFlight, Rng, World};
 use wallet_send::domain::{Commitment, Root, RpcId, SendResponse, SubmittedTx, Utxo};
 use wallet_send::full_peer::{FullPeer, Incoming, PeerWire};
 use wallet_send::ledger::{Ledger, PeerAnswer, ProbeRequest, ProbeResponse, verify_response};
-use wallet_send::node::{Collected, NodeServices, Proved, Prover, Responder, UtxoDb};
+use wallet_send::node::{NodeServices, Responder};
 use wallet_send::partial_ledger::{JobId, LedgerStores, Stored, Verifier, VerifyDone};
 use wallet_send::peers::{LinkEvent, PeerId, Peers, Wire, WireAnswer};
 use wallet_send::state::{CollectRequest, OwnedUtxosChunk, ProveRequest};
+use wallet_send::wallet_send::{Collected, Proved, Prover, UtxoDb};
 
 pub const MS: u64 = 1_000_000;
 

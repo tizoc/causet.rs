@@ -1,13 +1,13 @@
 //! The light node around wallet send: the root component, which holds the
 //! rest of the node (the RPC requests, the chain's UTXO root, the mempool),
-//! reads it to give its children their context (`plan_start`,
-//! `collection_guard`, a hydration's peers and mempool spends), owns the
-//! node's own I/O, and lowers its children's Outputs into its own Actions.
-//! Its children are wallet send, partial-ledger sync (which hydrates a send
-//! that lacks data) and the network layer, `Peers`.
+//! reads it to tell its children what they need of it (`send_facts`, a
+//! hydration's peers and mempool spends), answers RPCs, and lowers its
+//! children's Outputs: into its own Actions where it has something to decide
+//! or record, straight to a sibling where it does not. Its children are
+//! wallet send, partial-ledger sync (which hydrates a send that lacks data)
+//! and the network layer, `Peers`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use causet::*;
 use serde::{Deserialize, Serialize};
@@ -21,12 +21,10 @@ use crate::partial_ledger::{
     PartialLedgerSync, Stage, Verifier,
 };
 use crate::peers::{Correlation, Peers, PeersAction, PeersOutput, PeersState, Wire};
-use crate::state::{
-    CollectRequest, MempoolRequest, OwnedUtxosChunk, ProveRequest, WalletSendState,
-    validate_persisted_chunk,
-};
+use crate::state::{WalletSendState, validate_persisted_chunk};
 use crate::wallet_send::{
-    CollectionGuard, StartPlan, WalletSend, WalletSendAction, WalletSendOutput,
+    ANSWER_TIMEOUT, CollectionGuard, Prover, SendFacts, StartPlan, TIMED_OUT, UtxoDb, WalletSend,
+    WalletSendAction, WalletSendOutput,
 };
 
 pub const WALLET_SEND: Child<Node, WalletSend> = Child::new("wallet_send");
@@ -58,11 +56,18 @@ pub struct NodeState {
     /// Partial-ledger sync: probes, the wallet cache, hydrations.
     pub ledger: PartialLedgerState,
     pub peers: PeersState,
-    /// A deadline for every answer the node waits for, by the deadline's
-    /// own ID: armed with each request it sends out, cleared by that answer.
-    /// A send can wait for two at once (a hydration query still out while a
-    /// restarted collection reads pages), so each has its own.
-    pub deadlines: Pending<Awaited>,
+    /// A deadline for every hydration a send waits for, by the deadline's
+    /// own ID: armed as it begins, cleared as it ends. Wallet send keeps its
+    /// own for pages and proofs, and can be waiting for one of those too (a
+    /// hydration query still out while a restarted collection reads pages).
+    pub deadlines: Pending<AwaitedHydration>,
+}
+
+/// A hydration a send waits for, by its query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitedHydration {
+    pub rpc_id: RpcId,
+    pub query: RequestId,
 }
 
 /// A map whose keys are not strings, saved as a list of pairs: JSON and
@@ -91,28 +96,6 @@ pub(crate) mod pairs {
     }
 }
 
-/// An answer a send waits for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Awaited {
-    pub rpc_id: RpcId,
-    pub answer: Answer,
-}
-
-/// Which answer, by the request it answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Answer {
-    /// The next persisted page of a collection attempt.
-    Page(RequestId),
-    /// The proof of an attempt.
-    Proof(RequestId),
-    /// A hydration, by its query.
-    Hydration(RequestId),
-}
-
-/// How long a send waits for any one answer (a page, a proof, a hydration)
-/// before it gives up.
-pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
-
 impl NodeState {
     pub fn new(tip: BlockHash, root: Root) -> Self {
         Self {
@@ -139,13 +122,19 @@ impl NodeState {
         self.rpc.contains_key(&rpc_id)
     }
 
-    /// The children's invariants; that no send works while its hydration
-    /// probes or stores; and that every probe out is a request the network
-    /// has outstanding.
+    /// The children's invariants; that every hydration deadline is for one a
+    /// send still waits for; that no send works while its hydration probes or
+    /// stores; and that every probe out is a request the network has
+    /// outstanding.
     pub fn invariants(&self) -> Result<(), String> {
         self.wallet_send.invariants()?;
         self.ledger.invariants()?;
         self.peers.invariants()?;
+        for awaited in self.deadlines.values() {
+            if self.ledger.hydration_query(awaited.rpc_id) != Some(awaited.query) {
+                return Err(format!("a deadline outlived its hydration: {awaited:?}"));
+            }
+        }
         if let Some(rpc_id) = self.wallet_send.working().find(|r| self.hydrating(*r)) {
             return Err(format!("{rpc_id:?} works while its hydration is out"));
         }
@@ -166,32 +155,9 @@ impl NodeState {
 }
 
 // ---------------------------------------------------------------------------
-// The node's Services: the UTXO database, the prover, the RPC transport,
-// and partial-ledger sync's network, verifier and stores. Each answers
-// through the Event it is given a Reply for.
-
-#[derive(Debug, Event)]
-#[causet(type = "node.collected")]
-pub struct Collected {
-    pub request: CollectRequest,
-    pub result: Result<OwnedUtxosChunk, String>,
-}
-
-#[derive(Debug, Event)]
-#[causet(type = "node.proved")]
-pub struct Proved {
-    pub request_id: RequestId,
-    pub rpc_id: RpcId,
-    pub result: Result<SubmittedTx, String>,
-}
-
-pub trait UtxoDb: Send {
-    fn collect(&mut self, request: CollectRequest, reply: Reply<Collected>);
-}
-
-pub trait Prover: Send {
-    fn prove(&mut self, request: ProveRequest, reply: Reply<Proved>);
-}
+// The node's Services: the RPC transport, and its children's: wallet send's
+// UTXO database and prover, partial-ledger sync's network, verifier and
+// stores.
 
 pub trait Responder: Send {
     fn respond(&mut self, rpc_id: RpcId, response: SendResponse);
@@ -221,45 +187,32 @@ pub enum NodeAction {
         rpc_id: RpcId,
         req: SendRequest,
     },
-    Start {
-        rpc_id: RpcId,
-    },
     Cancel {
         rpc_id: RpcId,
     },
-    /// The heartbeat: at most one mempool page continues, round robin.
+    /// The heartbeat.
     CheckTimeouts,
-    /// A deadline fired: if its send still waits on that answer, the send
+    /// A hydration's deadline fired: if its send still waits on it, the send
     /// gives up.
     Expired {
         deadline: RequestId,
     },
-    ScanMempool {
-        request: MempoolRequest,
-    },
-    PersistedPage {
-        request: CollectRequest,
-        result: Result<OwnedUtxosChunk, String>,
-    },
-    Proved {
-        request_id: RequestId,
-        rpc_id: RpcId,
-        result: Result<SubmittedTx, String>,
-    },
-    /// Lowered from wallet send.
-    Collect(CollectRequest),
-    Prove(ProveRequest),
+    /// Lowered from wallet send, as `Submit` and `Respond` are.
     HydrationQuery {
         rpc_id: RpcId,
         anchor_root: Root,
         selection_error: String,
     },
-    HydrationForget {
+    /// Lowered from partial-ledger sync: a hydration began, or ended.
+    HydrationBegan {
         rpc_id: RpcId,
+        query: RequestId,
     },
-    /// Lowered from partial-ledger sync and the network.
-    Ledger(PartialLedgerOutput),
-    Peers(PeersOutput),
+    HydrationEnded {
+        rpc_id: RpcId,
+        /// Why it cannot be tried again, if it cannot.
+        error: Option<String>,
+    },
     Submit(SubmittedTx),
     Respond {
         rpc_id: RpcId,
@@ -288,8 +241,6 @@ pub enum NodeAction {
 #[derive(Debug, Effect)]
 #[causet(type = "node.effect")]
 pub enum NodeEffect {
-    Collect(CollectRequest),
-    Prove(ProveRequest),
     Respond {
         rpc_id: RpcId,
         response: SendResponse,
@@ -308,32 +259,15 @@ impl Component for Node {
     type Effect = NodeEffect;
     type Output = Never;
 
-    /// The enabling checks that read the RPC and wallet send.
     fn is_enabled(state: &NodeState, action: &NodeAction, _: Timestamp) -> bool {
-        let wallet_send = &state.wallet_send;
         match action {
             NodeAction::Send { rpc_id, .. } => !state.rpc.contains_key(rpc_id),
-            // Not while the send's probe is out or its results are being
-            // stored: a collection started then would outlive the
-            // hydration, whose own retry would then be refused.
-            NodeAction::Start { rpc_id } => {
-                state.rpc_pending(*rpc_id)
-                    && wallet_send.can_start(*rpc_id)
-                    && !state.hydrating(*rpc_id)
-            }
-            NodeAction::Cancel { rpc_id } => wallet_send.has_work(*rpc_id),
-            NodeAction::ScanMempool { request } => wallet_send.is_collecting_mempool(request),
-            NodeAction::PersistedPage { request, .. } => {
-                wallet_send.is_collecting_persisted(request)
-            }
-            NodeAction::Proved {
-                request_id, rpc_id, ..
-            } => wallet_send.is_proving(*rpc_id, *request_id),
+            NodeAction::Cancel { rpc_id } => state.wallet_send.has_work(*rpc_id),
             _ => true,
         }
     }
 
-    fn reduce(mut ctx: ComponentContext<'_, Self>, action: NodeAction, meta: &ActionMeta) {
+    fn reduce(mut ctx: ComponentContext<'_, Self>, action: NodeAction, _: &ActionMeta) {
         match action {
             NodeAction::Send { rpc_id, req } => {
                 ctx.state_mut().rpc.insert(
@@ -343,129 +277,28 @@ impl Component for Node {
                         status: RpcStatus::Pending,
                     },
                 );
-                ctx.into_emitter().emit_action(NodeAction::Start { rpc_id });
-            }
-            NodeAction::Start { rpc_id } => {
-                let plan = plan_start(ctx.state(), rpc_id, meta.time);
-                ctx.reduce_child(WALLET_SEND, WalletSendAction::Start { rpc_id, plan });
+                ctx.into_emitter()
+                    .to_child(WALLET_SEND, WalletSendAction::Start { rpc_id });
             }
             NodeAction::Cancel { rpc_id } => {
                 // Nothing of the cancelled work is awaited any more.
-                ctx.state_mut()
-                    .deadlines
-                    .retain(|_, awaited| awaited.rpc_id != rpc_id);
+                hydration_ended(ctx.state_mut(), rpc_id);
                 ctx.reduce_child(WALLET_SEND, WalletSendAction::Cancel { rpc_id });
             }
-            NodeAction::CheckTimeouts => {
-                match ctx.state().wallet_send.next_mempool_scan_request() {
-                    Ok(Some(request)) => ctx
-                        .into_emitter()
-                        .emit_action(NodeAction::ScanMempool { request }),
-                    Ok(None) => {}
-                    Err(rpc_id) => {
-                        bug_condition!(rpc_id = rpc_id; "wallet-send mempool scan readiness is inconsistent");
-                    }
-                }
-            }
-            NodeAction::ScanMempool { request } => {
-                let state = ctx.state();
-                let guard = collection_guard(state, request.rpc_id, request.request_id);
-                let chunk = (guard == CollectionGuard::Continue).then(|| {
-                    state.mempool.owned_outputs_chunk(
-                        request.cursor,
-                        request.max_scan_positions as usize,
-                        request.max_matches as usize,
-                    )
-                });
-                ctx.reduce_child(
-                    WALLET_SEND,
-                    WalletSendAction::MempoolChunk {
-                        request,
-                        guard,
-                        chunk,
-                    },
-                );
-            }
-            NodeAction::PersistedPage { request, result } => {
-                answered(ctx.state_mut(), Answer::Page(request.request_id));
-                let state = ctx.state();
-                let guard = collection_guard(state, request.rpc_id, request.request_id);
-                let spent = match &result {
-                    Ok(chunk)
-                        if guard == CollectionGuard::Continue
-                            && validate_persisted_chunk(&request, chunk).is_ok() =>
-                    {
-                        chunk
-                            .utxos
-                            .iter()
-                            .map(|(c, _)| *c)
-                            .filter(|c| state.mempool.has_spend(c))
-                            .collect()
-                    }
-                    _ => BTreeSet::new(),
-                };
-                ctx.reduce_child(
-                    WALLET_SEND,
-                    WalletSendAction::OwnedChunk {
-                        request,
-                        result,
-                        guard,
-                        spent,
-                    },
-                );
-            }
-            NodeAction::Proved {
-                request_id,
-                rpc_id,
-                result,
-            } => {
-                answered(ctx.state_mut(), Answer::Proof(request_id));
-                let rpc_pending = ctx.state().rpc_pending(rpc_id);
-                let action = match result {
-                    Ok(tx) => WalletSendAction::Prepared {
-                        request_id,
-                        rpc_id,
-                        tx,
-                        rpc_pending,
-                    },
-                    Err(error) => WalletSendAction::ProvingRejected {
-                        request_id,
-                        rpc_id,
-                        error,
-                        rpc_pending,
-                    },
-                };
-                ctx.reduce_child(WALLET_SEND, action);
-            }
-            NodeAction::Collect(request) => {
-                let awaited = Answer::Page(request.request_id);
-                let deadline = await_answer(&mut ctx, request.rpc_id, awaited);
-                let mut out = ctx.into_emitter();
-                out.emit_effect(NodeEffect::Collect(request));
-                out.emit_effect(NodeEffect::Arm { deadline });
-            }
-            NodeAction::Prove(request) => {
-                let awaited = Answer::Proof(request.request_id);
-                let deadline = await_answer(&mut ctx, request.rpc_id, awaited);
-                let mut out = ctx.into_emitter();
-                out.emit_effect(NodeEffect::Prove(request));
-                out.emit_effect(NodeEffect::Arm { deadline });
-            }
+            NodeAction::CheckTimeouts => ctx
+                .into_emitter()
+                .to_child(WALLET_SEND, WalletSendAction::ContinueScans),
             NodeAction::Expired { deadline } => {
-                // An answer that came in time cleared its deadline: stale.
+                // A hydration that ended in time cleared its deadline: stale.
                 let Some(awaited) = ctx.state_mut().deadlines.take(deadline) else {
                     return;
                 };
-                // So is one whose attempt has ended since, whatever ended it.
-                if !still_awaited(ctx.state(), awaited) {
+                let AwaitedHydration { rpc_id, query } = awaited;
+                if ctx.state().ledger.hydration_query(rpc_id) != Some(query) {
                     return;
                 }
-                let rpc_id = awaited.rpc_id;
-                ctx.state_mut()
-                    .deadlines
-                    .retain(|_, awaited| awaited.rpc_id != rpc_id);
                 ctx.reduce_child(WALLET_SEND, WalletSendAction::Cancel { rpc_id });
-                let response = SendResponse::rejected("timed out waiting for an answer".to_owned());
+                let response = SendResponse::rejected(TIMED_OUT.to_owned());
                 ctx.into_emitter()
                     .emit_action(NodeAction::Respond { rpc_id, response });
             }
@@ -477,91 +310,33 @@ impl Component for Node {
                 let query = hydration_query(ctx.state(), rpc_id, anchor_root, selection_error);
                 ctx.reduce_child(LEDGER, query);
             }
-            NodeAction::HydrationForget { rpc_id } => {
-                ctx.reduce_child(LEDGER, PartialLedgerAction::Forget { rpc_id });
+            // The send is syncing, and waits for the hydration at most
+            // `ANSWER_TIMEOUT`.
+            NodeAction::HydrationBegan { rpc_id, query } => {
+                let deadline = ctx.new_request();
+                let state = ctx.state_mut();
+                if let Some(rpc) = state.rpc.get_mut(&rpc_id) {
+                    rpc.status = RpcStatus::Syncing;
+                }
+                let awaited = AwaitedHydration { rpc_id, query };
+                state.deadlines.insert(deadline, awaited);
+                ctx.into_emitter().emit_effect(NodeEffect::Arm { deadline });
             }
-            NodeAction::Ledger(output) => match output {
-                PartialLedgerOutput::Request { job, peer, request } => {
-                    let correlation = Correlation(job.0);
-                    let request = PeersAction::Request {
-                        peer,
-                        correlation,
-                        request,
+            NodeAction::HydrationEnded { rpc_id, error } => {
+                hydration_ended(ctx.state_mut(), rpc_id);
+                if ctx.state().rpc_pending(rpc_id) {
+                    let next = match error {
+                        None => WalletSendAction::Start { rpc_id },
+                        Some(error) => WalletSendAction::Rejected { rpc_id, error },
                     };
-                    ctx.reduce_child(PEERS, request);
+                    ctx.into_emitter().to_child(WALLET_SEND, next);
                 }
-                // A hydration began: the send is syncing, and waits for it
-                // at most `ANSWER_TIMEOUT`.
-                PartialLedgerOutput::Syncing { rpc_id, query } => {
-                    if let Some(rpc) = ctx.state_mut().rpc.get_mut(&rpc_id) {
-                        rpc.status = RpcStatus::Syncing;
-                    }
-                    let deadline = await_answer(&mut ctx, rpc_id, Answer::Hydration(query));
-                    ctx.into_emitter().emit_effect(NodeEffect::Arm { deadline });
-                }
-                PartialLedgerOutput::Retry { rpc_id } => {
-                    hydration_ended(ctx.state_mut(), rpc_id);
-                    if ctx.state().rpc_pending(rpc_id) {
-                        ctx.into_emitter().emit_action(NodeAction::Start { rpc_id });
-                    }
-                }
-                PartialLedgerOutput::Rejected { rpc_id, error } => {
-                    hydration_ended(ctx.state_mut(), rpc_id);
-                    if ctx.state().rpc_pending(rpc_id) {
-                        ctx.reduce_child(WALLET_SEND, WalletSendAction::Rejected { rpc_id, error });
-                    }
-                }
-            },
-            NodeAction::Peers(output) => {
-                let action = match output {
-                    PeersOutput::Started {
-                        correlation,
-                        peer,
-                        request_id,
-                        request,
-                    } => PartialLedgerAction::Started {
-                        job: JobId(correlation.0),
-                        peer,
-                        request_id,
-                        request,
-                    },
-                    PeersOutput::Answered {
-                        correlation,
-                        peer,
-                        request_id,
-                        answer,
-                    } => PartialLedgerAction::Answered {
-                        job: JobId(correlation.0),
-                        peer,
-                        request_id,
-                        answer,
-                    },
-                    PeersOutput::Failed {
-                        correlation,
-                        peer,
-                        request_id,
-                        error,
-                    } => PartialLedgerAction::Failed {
-                        job: JobId(correlation.0),
-                        peer,
-                        request_id,
-                        error,
-                    },
-                    PeersOutput::Refused { correlation, peer } => PartialLedgerAction::Refused {
-                        job: JobId(correlation.0),
-                        peer,
-                    },
-                    PeersOutput::Gone { peer } => PartialLedgerAction::PeerGone { peer },
-                };
-                ctx.reduce_child(LEDGER, action);
             }
             NodeAction::Submit(tx) => ctx.state_mut().mempool.submit(&tx),
             // The answer finishes the RPC: the request goes, and wallet send
             // is told to cancel whatever it still holds for it.
             NodeAction::Respond { rpc_id, response } => {
-                ctx.state_mut()
-                    .deadlines
-                    .retain(|_, awaited| awaited.rpc_id != rpc_id);
+                hydration_ended(ctx.state_mut(), rpc_id);
                 if ctx.state_mut().rpc.remove(&rpc_id).is_some() {
                     let mut out = ctx.into_emitter();
                     out.emit_effect(NodeEffect::Respond { rpc_id, response });
@@ -586,14 +361,6 @@ impl Component for Node {
 
     fn handle(mut ctx: EffectContext<'_, Self>, effect: NodeEffect, _: &EffectMeta) {
         match effect {
-            NodeEffect::Collect(request) => {
-                let reply = ctx.reply::<Collected>();
-                ctx.service().db.collect(request, reply);
-            }
-            NodeEffect::Prove(request) => {
-                let reply = ctx.reply::<Proved>();
-                ctx.service().prover.prove(request, reply);
-            }
             NodeEffect::Respond { rpc_id, response } => {
                 ctx.service().responder.respond(rpc_id, response)
             }
@@ -606,18 +373,19 @@ impl Component for Node {
 
     fn register(r: &mut ComponentRegistry<'_, Self>) {
         r.child(WALLET_SEND, lens!(NodeState => wallet_send))
+            .service(Lens::identity())
+            .admit(may_send)
+            .facts(send_facts)
             .on_output(lower_wallet_send)
             .bind();
         r.child(LEDGER, lens!(NodeState => ledger))
             .service(Lens::identity())
-            .on_output(|_, output, port| port.emit_action(NodeAction::Ledger(output)))
+            .on_output(lower_ledger)
             .bind();
         r.child(PEERS, lens!(NodeState => peers))
             .service(Lens::identity())
-            .on_output(|_, output, port| port.emit_action(NodeAction::Peers(output)))
+            .on_output(lower_peers)
             .bind();
-        r.event::<Collected>();
-        r.event::<Proved>();
         r.event::<TimerFired>();
     }
 }
@@ -630,57 +398,11 @@ impl Adapts<TimerFired> for Node {
     }
 }
 
-/// Arms a deadline for an answer `rpc_id` now waits for.
-fn await_answer(ctx: &mut ComponentContext<'_, Node>, rpc_id: RpcId, answer: Answer) -> RequestId {
-    let deadline = ctx.new_request();
-    ctx.state_mut()
-        .deadlines
-        .insert(deadline, Awaited { rpc_id, answer });
-    deadline
-}
-
-/// Whether the send still waits for this answer: the attempt that asked is
-/// still the send's current one.
-fn still_awaited(state: &NodeState, awaited: Awaited) -> bool {
-    let Awaited { rpc_id, answer } = awaited;
-    match answer {
-        Answer::Page(attempt) => state.wallet_send.collection_pins(rpc_id, attempt).is_some(),
-        Answer::Proof(attempt) => state.wallet_send.is_proving(rpc_id, attempt),
-        Answer::Hydration(query) => state.ledger.hydration_query(rpc_id) == Some(query),
-    }
-}
-
-/// An awaited answer came: its deadline goes, and fires stale.
-fn answered(state: &mut NodeState, answer: Answer) {
-    state
-        .deadlines
-        .retain(|_, awaited| awaited.answer != answer);
-}
-
-impl Adapts<Collected> for Node {
-    fn adapt(event: Collected, port: &mut ActionPort<'_, Self>) {
-        port.emit_action(NodeAction::PersistedPage {
-            request: event.request,
-            result: event.result,
-        });
-    }
-}
-
-impl Adapts<Proved> for Node {
-    fn adapt(event: Proved, port: &mut ActionPort<'_, Self>) {
-        port.emit_action(NodeAction::Proved {
-            request_id: event.request_id,
-            rpc_id: event.rpc_id,
-            result: event.result,
-        });
-    }
-}
-
 /// A send's hydration ended: its deadline goes.
 fn hydration_ended(state: &mut NodeState, rpc_id: RpcId) {
-    state.deadlines.retain(|_, awaited| {
-        awaited.rpc_id != rpc_id || !matches!(awaited.answer, Answer::Hydration(_))
-    });
+    state
+        .deadlines
+        .retain(|_, awaited| awaited.rpc_id != rpc_id);
 }
 
 /// A hydration query, with what partial-ledger sync cannot read itself: the
@@ -720,30 +442,153 @@ pub fn hydration_query(
     }
 }
 
-/// Wallet send's Outputs become the node's Actions, in order.
 fn lower_wallet_send(
     _: Child<Node, WalletSend>,
     output: WalletSendOutput,
     port: &mut ActionPort<'_, Node>,
 ) {
-    port.emit_action(match output {
-        WalletSendOutput::Collect(request) => NodeAction::Collect(request),
-        WalletSendOutput::ScanMempool(request) => NodeAction::ScanMempool { request },
-        WalletSendOutput::Prove(request) => NodeAction::Prove(request),
-        WalletSendOutput::Restart { rpc_id } => NodeAction::Start { rpc_id },
+    match output {
         WalletSendOutput::HydrationQuery {
             rpc_id,
             anchor_root,
             selection_error,
-        } => NodeAction::HydrationQuery {
+        } => port.emit_action(NodeAction::HydrationQuery {
             rpc_id,
             anchor_root,
             selection_error,
+        }),
+        WalletSendOutput::HydrationForget { rpc_id } => {
+            port.to_child(LEDGER, PartialLedgerAction::Forget { rpc_id })
+        }
+        WalletSendOutput::Submit(tx) => port.emit_action(NodeAction::Submit(tx)),
+        WalletSendOutput::Respond { rpc_id, response } => {
+            port.emit_action(NodeAction::Respond { rpc_id, response })
+        }
+    }
+}
+
+fn lower_ledger(
+    _: Child<Node, PartialLedgerSync>,
+    output: PartialLedgerOutput,
+    port: &mut ActionPort<'_, Node>,
+) {
+    match output {
+        PartialLedgerOutput::Request { job, peer, request } => port.to_child(
+            PEERS,
+            PeersAction::Request {
+                peer,
+                correlation: Correlation(job.0),
+                request,
+            },
+        ),
+        PartialLedgerOutput::Syncing { rpc_id, query } => {
+            port.emit_action(NodeAction::HydrationBegan { rpc_id, query })
+        }
+        PartialLedgerOutput::Retry { rpc_id } => port.emit_action(NodeAction::HydrationEnded {
+            rpc_id,
+            error: None,
+        }),
+        PartialLedgerOutput::Rejected { rpc_id, error } => {
+            port.emit_action(NodeAction::HydrationEnded {
+                rpc_id,
+                error: Some(error),
+            })
+        }
+    }
+}
+
+/// The network's answers are partial-ledger sync's.
+fn lower_peers(_: Child<Node, Peers>, output: PeersOutput, port: &mut ActionPort<'_, Node>) {
+    let action = match output {
+        PeersOutput::Started {
+            correlation,
+            peer,
+            request_id,
+            request,
+        } => PartialLedgerAction::Started {
+            job: JobId(correlation.0),
+            peer,
+            request_id,
+            request,
         },
-        WalletSendOutput::HydrationForget { rpc_id } => NodeAction::HydrationForget { rpc_id },
-        WalletSendOutput::Submit(tx) => NodeAction::Submit(tx),
-        WalletSendOutput::Respond { rpc_id, response } => NodeAction::Respond { rpc_id, response },
-    });
+        PeersOutput::Answered {
+            correlation,
+            peer,
+            request_id,
+            answer,
+        } => PartialLedgerAction::Answered {
+            job: JobId(correlation.0),
+            peer,
+            request_id,
+            answer,
+        },
+        PeersOutput::Failed {
+            correlation,
+            peer,
+            request_id,
+            error,
+        } => PartialLedgerAction::Failed {
+            job: JobId(correlation.0),
+            peer,
+            request_id,
+            error,
+        },
+        PeersOutput::Refused { correlation, peer } => PartialLedgerAction::Refused {
+            job: JobId(correlation.0),
+            peer,
+        },
+        PeersOutput::Gone { peer } => PartialLedgerAction::PeerGone { peer },
+    };
+    port.to_child(LEDGER, action);
+}
+
+/// What wallet send's own State cannot say of a start. Not while the send's
+/// probe is out or its results are being stored: a collection started then
+/// would outlive the hydration, whose own retry would then be refused.
+fn may_send(node: &NodeState, action: &WalletSendAction, _: Timestamp) -> bool {
+    match action {
+        WalletSendAction::Start { rpc_id } => node.rpc_pending(*rpc_id) && !node.hydrating(*rpc_id),
+        _ => true,
+    }
+}
+
+/// What wallet send is told of the rest of the node.
+fn send_facts(node: &NodeState, action: &WalletSendAction, now: Timestamp) -> SendFacts {
+    match action {
+        WalletSendAction::Start { rpc_id } => SendFacts::Start(plan_start(node, *rpc_id, now)),
+        WalletSendAction::PersistedPage { request, result } => {
+            let guard = collection_guard(node, request.rpc_id, request.request_id);
+            let spent = match result {
+                Ok(chunk)
+                    if guard == CollectionGuard::Continue
+                        && validate_persisted_chunk(request, chunk).is_ok() =>
+                {
+                    let commitments = chunk.utxos.iter().map(|(c, _)| *c);
+                    commitments.filter(|c| node.mempool.has_spend(c)).collect()
+                }
+                _ => BTreeSet::new(),
+            };
+            SendFacts::Page { guard, spent }
+        }
+        WalletSendAction::ScanMempool { request } => {
+            let guard = collection_guard(node, request.rpc_id, request.request_id);
+            let chunk = (guard == CollectionGuard::Continue).then(|| {
+                node.mempool.owned_outputs_chunk(
+                    request.cursor,
+                    request.max_scan_positions as usize,
+                    request.max_matches as usize,
+                )
+            });
+            SendFacts::MempoolPage { guard, chunk }
+        }
+        WalletSendAction::Proved { rpc_id, .. } => SendFacts::Proved {
+            rpc_pending: node.rpc_pending(*rpc_id),
+        },
+        WalletSendAction::Cancel { .. }
+        | WalletSendAction::ContinueScans
+        | WalletSendAction::Expired { .. }
+        | WalletSendAction::Rejected { .. } => SendFacts::None,
+    }
 }
 
 /// What `Start` will do, read from the node.

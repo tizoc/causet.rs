@@ -1,12 +1,12 @@
 //! Scheduling, invariant checks and the owning Store.
 
 use crate::{
-    Boundary, BugPlace, BusDepths, Category, Clock, Component, Envelope, EventBus, EventInbox,
-    EventReadiness, EventSink, Exec, ExecMeta, Execution, ExecutionId, FaultInfo, FaultUnwind,
-    IGNORING, Message, Mount, Observer, ObserverPanic, Origin, Path, Payload, Phase, Protocol,
-    ProtocolDefs, Queued, Refusal, RefusedBy, RegistrationError, Registry, ResolveError, SentFrom,
-    SessionId, SystemClock, Timestamp, Watch, bug, fault_unwind, ignoring_panics, notify,
-    panic_message,
+    Boundary, BugPlace, BusDepths, Category, Clock, Component, Envelope, ErasedFacts, EventBus,
+    EventInbox, EventReadiness, EventSink, Exec, ExecMeta, Execution, ExecutionId, FactsInfo,
+    FaultInfo, FaultUnwind, IGNORING, Message, Mount, Observer, ObserverPanic, Origin, Path,
+    Payload, Phase, Protocol, ProtocolDefs, Queued, Refusal, RefusedBy, RegistrationError,
+    Registry, ResolveError, SentFrom, SessionId, SystemClock, Timestamp, Watch, bug, fault_unwind,
+    ignoring_panics, notify, panic_message,
 };
 use std::any::Any;
 use std::fmt::Debug;
@@ -466,6 +466,37 @@ impl Core {
         }
     }
 
+    /// The facts the slot of `target` computes for the Action starting, at
+    /// its execution's time, placed at the parent; the observers are told.
+    fn facts(
+        &mut self,
+        binding: &dyn ErasedFacts,
+        target: usize,
+        action: &dyn Any,
+        meta: &ExecMeta,
+    ) -> Payload {
+        // SAFETY: used only within this call.
+        let proto = unsafe { self.protocol() };
+        let def = &proto.mounts[target];
+        let parent = def.parent.expect("only a slot binds facts");
+        self.open.push((Some(meta.id), Phase::Facts, parent));
+        let state = proto
+            .state_ref(&*self.state, parent)
+            .expect("admitted, so available");
+        let facts = binding.compute(state, action, meta.time);
+        self.open.pop();
+        self.flush_bugs(Phase::Facts, Some(meta.id), parent);
+        self.observe(meta.id, target, Boundary::Start, |o| {
+            o.facts(&FactsInfo {
+                path: &def.path,
+                instance: def.instance,
+                at: meta.id,
+                facts: binding.view(&facts),
+            })
+        });
+        facts
+    }
+
     pub(super) fn run_action(
         &mut self,
         target: usize,
@@ -491,6 +522,10 @@ impl Core {
         self.observe(meta.id, target, Boundary::Start, |o| {
             o.action_start(&observed, (def.view_action)(payload.as_any()))
         });
+        let mut facts = def
+            .facts
+            .as_ref()
+            .map(|binding| self.facts(&**binding, target, payload.as_any(), &meta));
 
         let mut exec = Exec::new(
             self.session,
@@ -505,7 +540,9 @@ impl Core {
             let watch = Watch {
                 observers: &mut self.observers,
             };
-            (def.run)(proto, target, state, &mut exec, watch, payload, &meta);
+            (def.run)(
+                proto, target, state, &mut exec, watch, payload, &mut facts, &meta,
+            );
         }
         self.open.pop();
         self.flush_bugs(Phase::Reducer, Some(meta.id), target);
@@ -594,7 +631,7 @@ impl Core {
             self.fifo_pool.pop().unwrap_or_default(),
         );
         self.open.push((Some(meta.id), Phase::Adapter, target));
-        (binding.adapt)(def.instance, target, &mut exec, envelope.payload);
+        (binding.adapt)(proto, target, &mut exec, envelope.payload);
         self.open.pop();
         self.flush_bugs(Phase::Adapter, Some(meta.id), target);
         self.observe(meta.id, target, Boundary::Finish, |o| {
@@ -958,6 +995,23 @@ impl<S: 'static, Svc: 'static> Store<S, Svc> {
         self.core
             .services
             .downcast_ref()
+            .expect("root Services type")
+    }
+
+    /// The application's Services, to change between root inputs: to take a
+    /// receiver out, hand over a host's request, or shut down. It reaches no
+    /// State, and an execution holds the Store, so no handler ever sees a
+    /// Service change under it. It works on a faulted Store too, so a host
+    /// can still shut its Services down.
+    ///
+    /// An Event sent from here takes the lane its thread has: the Store lane
+    /// only on the thread that last ran a root input (`dispatch_to`,
+    /// `drain_events`), else the bounded worker lane, where it can be refused
+    /// as full. A Store that has run nothing yet has no Store lane.
+    pub fn services_mut(&mut self) -> &mut Svc {
+        self.core
+            .services
+            .downcast_mut()
             .expect("root Services type")
     }
 

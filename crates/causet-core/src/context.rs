@@ -2,8 +2,9 @@
 
 use crate::{
     ActionMeta, Boundary, Category, Child, ChildCall, ChildOutcome, Collected, Component, Exec,
-    ExecutionId, InlineCall, InstanceId, Message, Observer, Origin, Payload, Phase, ProtocolDefs,
-    Queued, RawEmission, Refusal, RefusedBy, RequestId, SentFrom, Timestamp, bug,
+    ExecutionId, FactsInfo, InlineCall, InstanceId, Message, Observer, Origin, Payload, Phase,
+    ProtocolDefs, Queued, RawEmission, Reads, Refusal, RefusedBy, RequestId, SentFrom, Timestamp,
+    bug,
 };
 use std::any::Any;
 use std::marker::PhantomData;
@@ -111,6 +112,8 @@ impl Watch<'_> {
 pub struct ComponentContext<'a, C: Component> {
     pub(super) backend: Backend<'a>,
     pub(super) state: &'a mut C::State,
+    /// A `C::Facts`, when the slot binds them, until the reducer takes them.
+    pub(super) facts: &'a mut Option<Payload>,
     pub(super) meta: &'a ActionMeta,
     pub(super) _c: PhantomData<fn() -> C>,
 }
@@ -124,6 +127,28 @@ impl<'a, C: Component> ComponentContext<'a, C> {
     /// The component's State, to change.
     pub fn state_mut(&mut self) -> &mut C::State {
         &mut *self.state
+    }
+
+    /// What the parent's slot computed for this Action (`Reads`), by value.
+    /// Take it once, before `into_emitter`.
+    ///
+    /// Panics, which faults the Store, if it was taken already or nothing
+    /// supplied it. In a Store, `freeze` rules out the second for a component
+    /// that declares that it reads facts (`ComponentRegistry::facts`); under a
+    /// `Harness`, the test supplies them (`Harness::facts`).
+    #[track_caller]
+    pub fn take_facts(&mut self) -> C::Facts
+    where
+        C: Reads,
+    {
+        self.facts
+            .take()
+            .expect(
+                "no facts to take: taken already, or never supplied \
+                 (`r.facts()` and `SlotBinding::facts`, or `Harness::facts`)",
+            )
+            .take()
+            .expect("the component's Facts type")
     }
 
     /// One counter per execution, shared with children called inline.
@@ -155,9 +180,10 @@ impl<'a, C: Component> ComponentContext<'a, C> {
     /// The child's checks run first, in a Store's order: its State is there,
     /// its root guard (only when this is the root's context, the one that
     /// holds the whole State; see `Registry::admit`), the slot guard, its own
-    /// `is_enabled`. A panic in them, or in the child's reducer, unwinds
-    /// through this call like any panic in this reducer; uncaught, it faults
-    /// the Store.
+    /// `is_enabled`. Then the slot computes the child's facts, if it reads
+    /// any, from this component's State as changed so far. A panic in any of
+    /// these, or in the child's reducer, unwinds through this call like any
+    /// panic in this reducer; uncaught, it faults the Store.
     pub fn reduce_child<D: Component>(
         &mut self,
         slot: Child<C, D>,
@@ -243,6 +269,29 @@ impl<'a, C: Component> ComponentContext<'a, C> {
             };
             o.inline_action(&inline, &action)
         });
+        // The facts are read from the parent's State, which ends the borrow
+        // of the child's.
+        let mut facts = None;
+        let child_state = if let Some(binding) = &def.facts {
+            let computed = {
+                let _parent = bug::Attribute(Phase::Facts, mount);
+                binding.compute(&*self.state, &action, now)
+            };
+            watch.tell(at, Boundary::Inline, child, |o| {
+                o.facts(&FactsInfo {
+                    path: &def.path,
+                    instance: def.instance,
+                    at,
+                    facts: binding.view(&computed),
+                })
+            });
+            facts = Some(computed);
+            lens.get_mut(&mut *self.state)
+                .and_then(|state| state.downcast_mut::<D::State>())
+                .expect("the child's State was there")
+        } else {
+            child_state
+        };
 
         let ctx = ComponentContext::<D> {
             backend: Backend::Store {
@@ -252,6 +301,7 @@ impl<'a, C: Component> ComponentContext<'a, C> {
                 watch,
             },
             state: child_state,
+            facts: &mut facts,
             meta: self.meta,
             _c: PhantomData,
         };
@@ -367,7 +417,7 @@ impl<C: Component> ComponentEmitter<'_, C> {
         };
         bug::tag(Phase::Reducer, mount);
         let _parent = bug::Attribute(Phase::Reducer, parent);
-        lower.lower(Payload::new(output), exec, parent, origin);
+        lower.lower(proto, Payload::new(output), exec, parent, origin);
     }
 
     fn push(&mut self, category: Category, target: usize, payload: Payload) {
@@ -394,8 +444,10 @@ impl<C: Component> ComponentEmitter<'_, C> {
 }
 
 /// Action-only port given to an Output lowerer (scoped to the parent) or an
-/// Event adapter (scoped to its own instance).
+/// Event adapter (scoped to its own instance): it queues Actions for that
+/// component and for its children.
 pub struct ActionPort<'a, P: Component> {
+    pub(super) proto: &'a ProtocolDefs,
     pub(super) exec: &'a mut Exec,
     pub(super) target: usize,
     pub(super) mode: PortMode,
@@ -412,6 +464,20 @@ pub(super) enum PortMode {
 impl<P: Component> ActionPort<'_, P> {
     /// Queues an Action for the port's component.
     pub fn emit_action(&mut self, action: P::Action) {
+        self.push(self.target, Payload::new(action));
+    }
+
+    /// Queues an Action for the child at `slot`, without one of the port's own
+    /// component to forward it: for an Output or Event that another child acts
+    /// on and this component has nothing to decide or record about. The
+    /// child's guards and `is_enabled` check it as its turn comes, as they
+    /// check any queued Action; its origin is the Output or Event.
+    pub fn to_child<D: Component>(&mut self, slot: Child<P, D>, action: D::Action) {
+        let child = self.proto.resolve_slot::<D>(self.target, slot.name);
+        self.push(child, Payload::new(action));
+    }
+
+    fn push(&mut self, target: usize, payload: Payload) {
         let origin = match &mut self.mode {
             PortMode::Lowering { origin, next } => {
                 let o = Origin {
@@ -430,8 +496,8 @@ impl<P: Component> ActionPort<'_, P> {
         };
         self.exec.fifo.push(Queued {
             category: Category::Action,
-            target: self.target,
-            payload: Payload::new(action),
+            target,
+            payload,
             origin,
         });
     }

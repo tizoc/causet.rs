@@ -3,7 +3,7 @@
 use crate::{
     ActionMeta, ActionPort, Adapts, Backend, Child, Component, ComponentContext, Core,
     EffectContext, EffectMeta, Event, Exec, InstanceId, Lens, Message, Never, Origin, Payload,
-    PortMode, Timestamp, ViewFn, Watch, view_as,
+    PortMode, Reads, Timestamp, ViewFn, Watch, view_as,
 };
 use std::any::Any;
 use std::any::TypeId;
@@ -65,12 +65,40 @@ impl<S: 'static, DS: 'static, A: 'static> ErasedRootGuard for RootGuard<S, DS, A
     }
 }
 
-pub(super) trait ErasedLower: Send + Sync {
-    fn lower(&self, output: Payload, exec: &mut Exec, parent: usize, origin: Origin);
+pub(super) trait ErasedFacts: Send + Sync {
+    fn compute(&self, parent: &dyn Any, action: &dyn Any, now: Timestamp) -> Payload;
+    /// What `compute` returned, for observers.
+    fn view<'f>(&self, facts: &'f Payload) -> &'f dyn Debug;
 }
 
-/// A parent's lowerer for one slot: turns the child's Output into parent
-/// Actions. It is told which slot, so one function can serve several.
+pub(super) struct Facts<PS, A, F>(fn(&PS, &A, Timestamp) -> F);
+
+impl<PS: 'static, A: 'static, F: Debug + Send + 'static> ErasedFacts for Facts<PS, A, F> {
+    fn compute(&self, parent: &dyn Any, action: &dyn Any, now: Timestamp) -> Payload {
+        let parent = parent.downcast_ref::<PS>().expect("parent State type");
+        let action = action.downcast_ref::<A>().expect("child Action type");
+        Payload::new((self.0)(parent, action, now))
+    }
+
+    fn view<'f>(&self, facts: &'f Payload) -> &'f dyn Debug {
+        facts.downcast_ref::<F>().expect("child Facts type")
+    }
+}
+
+pub(super) trait ErasedLower: Send + Sync {
+    fn lower(
+        &self,
+        proto: &ProtocolDefs,
+        output: Payload,
+        exec: &mut Exec,
+        parent: usize,
+        origin: Origin,
+    );
+}
+
+/// A parent's lowerer for one slot: turns the child's Output into Actions,
+/// the parent's or its children's. It is told which slot, so one function can
+/// serve several.
 pub type LowerFn<P, D> = fn(Child<P, D>, <D as Component>::Output, &mut ActionPort<'_, P>);
 
 pub(super) struct Lower<P: Component, D: Component> {
@@ -79,9 +107,17 @@ pub(super) struct Lower<P: Component, D: Component> {
 }
 
 impl<P: Component, D: Component> ErasedLower for Lower<P, D> {
-    fn lower(&self, output: Payload, exec: &mut Exec, parent: usize, origin: Origin) {
+    fn lower(
+        &self,
+        proto: &ProtocolDefs,
+        output: Payload,
+        exec: &mut Exec,
+        parent: usize,
+        origin: Origin,
+    ) {
         let output = output.take::<D::Output>().expect("child Output type");
         let mut port = ActionPort::<P> {
+            proto,
             exec,
             target: parent,
             mode: PortMode::Lowering { origin, next: 0 },
@@ -91,13 +127,22 @@ impl<P: Component, D: Component> ErasedLower for Lower<P, D> {
     }
 }
 
-pub(super) type RunFn =
-    fn(&ProtocolDefs, usize, &mut dyn Any, &mut Exec, Watch<'_>, Payload, &ActionMeta);
+pub(super) type RunFn = fn(
+    &ProtocolDefs,
+    usize,
+    &mut dyn Any,
+    &mut Exec,
+    Watch<'_>,
+    Payload,
+    &mut Option<Payload>,
+    &ActionMeta,
+);
 pub(super) type HandleFn = fn(&mut Core, usize, Payload, &EffectMeta);
-pub(super) type AdaptFn = fn(InstanceId, usize, &mut Exec, Payload);
+pub(super) type AdaptFn = fn(&ProtocolDefs, usize, &mut Exec, Payload);
 pub(super) type AdmitFn = fn(&dyn Any, &dyn Any, Timestamp) -> bool;
 pub(super) type KindFn = fn(&dyn Any) -> &'static str;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_reduce<C: Component>(
     proto: &ProtocolDefs,
     mount: usize,
@@ -105,6 +150,7 @@ pub(super) fn run_reduce<C: Component>(
     exec: &mut Exec,
     watch: Watch<'_>,
     payload: Payload,
+    facts: &mut Option<Payload>,
     meta: &ActionMeta,
 ) {
     let state = state.downcast_mut::<C::State>().expect("State type");
@@ -118,6 +164,7 @@ pub(super) fn run_reduce<C: Component>(
                 watch,
             },
             state,
+            facts,
             meta,
             _c: PhantomData,
         },
@@ -147,17 +194,18 @@ pub(super) fn run_handle<C: Component>(
 }
 
 pub(super) fn run_adapt<C: Adapts<Ev>, Ev: Event>(
-    instance: InstanceId,
+    proto: &ProtocolDefs,
     mount: usize,
     exec: &mut Exec,
     payload: Payload,
 ) {
     let event = payload.take::<Ev>().expect("Event type");
     let mut port = ActionPort::<C> {
+        proto,
         exec,
         target: mount,
         mode: PortMode::Adapting {
-            component: instance,
+            component: proto.mounts[mount].instance,
         },
         _p: PhantomData,
     };
@@ -215,6 +263,10 @@ pub(super) struct MountDef {
     /// The application's guard on this mount, reading the whole State.
     pub(super) root_guard: Option<Box<dyn ErasedRootGuard>>,
     pub(super) lower: Option<Box<dyn ErasedLower>>,
+    /// The component declared that it reads facts.
+    pub(super) reads_facts: bool,
+    /// How the parent's slot computes them.
+    pub(super) facts: Option<Box<dyn ErasedFacts>>,
     pub(super) events: Vec<EventBinding>,
     pub(super) run: RunFn,
     pub(super) handle: HandleFn,
@@ -243,6 +295,8 @@ impl MountDef {
             guard: None,
             root_guard: None,
             lower: None,
+            reads_facts: false,
+            facts: None,
             events: Vec::new(),
             run: run_reduce::<C>,
             handle: run_handle::<C>,
@@ -305,6 +359,19 @@ pub enum Problem {
         /// The child's mount path.
         path: String,
     },
+    /// The component reads facts and its slot binds none, or it is the
+    /// root, which no slot holds.
+    NoFacts {
+        /// The component's mount path.
+        path: String,
+    },
+    /// The slot binds facts and the component does not declare that it reads
+    /// them (`ComponentRegistry::facts`), so another slot could omit them
+    /// unreported.
+    UndeclaredFacts {
+        /// The component's mount path.
+        path: String,
+    },
     /// `r.event::<Ev>()` was called twice for one mount.
     EventRegisteredTwice {
         /// The mount's path.
@@ -360,6 +427,11 @@ impl fmt::Display for Problem {
             ),
             Self::SlotBoundTwice { path } => write!(f, "slot {path} bound twice"),
             Self::NoLowerer { path } => write!(f, "{path} reports Outputs but has no lowerer"),
+            Self::NoFacts { path } => write!(f, "{path} reads facts but no slot binds them"),
+            Self::UndeclaredFacts { path } => write!(
+                f,
+                "{path} is given facts but does not declare that it reads them (`r.facts()`)"
+            ),
             Self::EventRegisteredTwice { path, event } => {
                 write!(f, "{path} registered Event {event} twice")
             }
@@ -511,6 +583,14 @@ impl<S: 'static, Svc: 'static> Registry<S, Svc> {
                 }
             }
         }
+        for def in &mounts {
+            let path = || def.path.to_string();
+            match (def.reads_facts, def.facts.is_some()) {
+                (true, false) => errors.push(Problem::NoFacts { path: path() }),
+                (false, true) => errors.push(Problem::UndeclaredFacts { path: path() }),
+                _ => {}
+            }
+        }
         // An Effect handler's Service is projected from the root's through
         // every mount on the way, so each of them needs a Service lens.
         for (index, def) in mounts.iter().enumerate() {
@@ -618,7 +698,18 @@ impl<C: Component> ComponentRegistry<'_, C> {
             service: None,
             guard: None,
             lower: None,
+            facts: None,
         }
+    }
+
+    /// Declares that this component reads facts (`Reads`). `freeze` reports a
+    /// slot that binds none, and facts bound for a component that does not
+    /// declare it.
+    pub fn facts(&mut self)
+    where
+        C: Reads,
+    {
+        self.builder.mounts[self.mount].reads_facts = true;
     }
 
     /// Accepts Events of type `Ev`, adapted by the component's `Adapts<Ev>`.
@@ -645,8 +736,8 @@ impl<C: Component> ComponentRegistry<'_, C> {
     }
 }
 
-/// A child slot being bound: add the Service lens, a guard and a lowerer as
-/// needed, then `bind`.
+/// A child slot being bound: add the Service lens, a guard, facts and a
+/// lowerer as needed, then `bind`.
 #[must_use = "a child registration takes effect only after `.bind()`"]
 pub struct SlotBinding<'b, C: Component, D: Component> {
     pub(super) builder: &'b mut Builder,
@@ -657,6 +748,7 @@ pub struct SlotBinding<'b, C: Component, D: Component> {
     pub(super) service: Option<Box<dyn ErasedLens>>,
     pub(super) guard: Option<Box<dyn ErasedGuard>>,
     pub(super) lower: Option<Box<dyn ErasedLower>>,
+    pub(super) facts: Option<Box<dyn ErasedFacts>>,
 }
 
 impl<C: Component, D: Component> SlotBinding<'_, C, D> {
@@ -670,6 +762,18 @@ impl<C: Component, D: Component> SlotBinding<'_, C, D> {
     /// an Action it refuses never runs.
     pub fn admit(mut self, guard: fn(&C::State, &D::Action, Timestamp) -> bool) -> Self {
         self.guard = Some(Box::new(Guard(guard)));
+        self
+    }
+
+    /// Computes the child's facts (`Reads`) from this component's State, for
+    /// each Action admitted to the child, just before its reducer runs; for an
+    /// inline call (`reduce_child`), from this component's State as its
+    /// reducer has changed it so far. Pure, like a guard.
+    pub fn facts(mut self, facts: fn(&C::State, &D::Action, Timestamp) -> D::Facts) -> Self
+    where
+        D: Reads,
+    {
+        self.facts = Some(Box::new(Facts(facts)));
         self
     }
 
@@ -690,6 +794,7 @@ impl<C: Component, D: Component> SlotBinding<'_, C, D> {
             service,
             guard,
             lower,
+            facts,
         } = self;
         if let Some(i) = builder.unfinished.iter().position(|p| *p == path) {
             builder.unfinished.remove(i);
@@ -713,6 +818,7 @@ impl<C: Component, D: Component> SlotBinding<'_, C, D> {
         def.service_lens = service;
         def.guard = guard;
         def.lower = lower;
+        def.facts = facts;
         builder.mounts.push(def);
         builder.mounts[parent].children.push((slot.name, index));
         D::register(&mut ComponentRegistry {

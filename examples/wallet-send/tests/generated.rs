@@ -25,9 +25,10 @@ use sim::{MS, Shared};
 use wallet_send::domain::{BlockHash, Commitment, Owner, Root, RpcId, SendRequest, Utxo};
 use wallet_send::full_peer::{Fault, FullPeer, FullPeerAction, FullPeerState, PeerServices};
 use wallet_send::ledger::{Ledger, ProbeRequest};
-use wallet_send::node::{LEDGER, Node, NodeAction, NodeServices, NodeState, PEERS};
+use wallet_send::node::{LEDGER, Node, NodeAction, NodeServices, NodeState, PEERS, WALLET_SEND};
 use wallet_send::partial_ledger::{JobPhase, PartialLedgerAction, PartialLedgerSync, Stage};
 use wallet_send::peers::PeerId;
+use wallet_send::wallet_send::WalletSendAction;
 
 const START: Timestamp = 1_000 * MS;
 const OWNERS: u32 = 3;
@@ -238,6 +239,7 @@ fn generated(rng: &mut Rng, lossy: bool) {
     .check("light node", NodeState::invariants)
     .publish(&group, light_view);
     let mount = light.mount(&root::<Node>());
+    let wallet = light.mount(&root::<Node>().child(WALLET_SEND));
     let ledger_mount = light.mount(&root::<Node>().child(LEDGER));
     let peers_mount = light.mount(&root::<Node>().child(PEERS));
     shared.light_at(light.sink().clone(), peers_mount);
@@ -393,7 +395,7 @@ fn generated(rng: &mut Rng, lossy: bool) {
                 let open: Vec<RpcId> = light.state().rpc.keys().copied().collect();
                 if !open.is_empty() {
                     let rpc_id = open[rng.below(open.len() as u64) as usize];
-                    light.dispatch(&mount, NodeAction::Start { rpc_id });
+                    light.dispatch(&wallet, WalletSendAction::Start { rpc_id });
                 }
             }
             // An open send cancelled and started again: a replacement
@@ -432,7 +434,7 @@ fn generated(rng: &mut Rng, lossy: bool) {
                         shared.sim().abandoned.insert(query);
                     }
                     light.dispatch(&mount, NodeAction::Cancel { rpc_id });
-                    light.dispatch(&mount, NodeAction::Start { rpc_id });
+                    light.dispatch(&wallet, WalletSendAction::Start { rpc_id });
                 }
             }
             Step::Seed => {}
@@ -546,6 +548,8 @@ fn generated(rng: &mut Rng, lossy: bool) {
         state.ledger.hydrations
     );
     assert!(state.peers.outstanding.is_empty(), "requests left out");
+    assert!(state.deadlines.is_empty(), "hydration deadlines left");
+    assert_eq!(state.wallet_send.awaited().count(), 0, "deadlines left");
     // No two queued transactions spend the same input.
     let mut spent = BTreeSet::new();
     for responses in sim.responses.values() {

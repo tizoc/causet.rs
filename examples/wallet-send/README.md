@@ -7,8 +7,9 @@ It is useful after the shop and P2P examples.
 Read in this order:
 
 1. [`src/state.rs`](src/state.rs): the send lifecycle and its transition helpers.
-2. [`src/wallet_send.rs`](src/wallet_send.rs): the component and its ordered emissions.
-3. [`src/node.rs`](src/node.rs): context, child integration and I/O ownership.
+2. [`src/wallet_send.rs`](src/wallet_send.rs): the component, its
+   facts, its I/O and its ordered emissions.
+3. [`src/node.rs`](src/node.rs): the facts, guards and Outputs that connect the children.
 4. `tests/`: focused transitions, deadlines, probe lifecycle, then the
    simulated world and generated scenarios.
 

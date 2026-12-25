@@ -13,14 +13,15 @@ use wallet_send::domain::{
 };
 use wallet_send::ledger::{Ledger, ProbeRequest, ProbeResponse};
 use wallet_send::node::{
-    Collected, LEDGER, Node, NodeAction, NodeServices, NodeState, PEERS, Proved, Prover, Responder,
-    RpcRequest, RpcStatus, UtxoDb,
+    LEDGER, Node, NodeAction, NodeServices, NodeState, PEERS, Responder, RpcRequest, RpcStatus,
+    WALLET_SEND,
 };
 use wallet_send::partial_ledger::{
     JobId, LedgerStores, PartialLedgerAction, PartialLedgerSync, Stored, Verifier, VerifyDone,
 };
 use wallet_send::peers::{PeerId, Peers, PeersAction, Wire, WireAnswer};
 use wallet_send::state::{CollectRequest, OwnedUtxosChunk, ProveRequest};
+use wallet_send::wallet_send::{Collected, Proved, Prover, UtxoDb, WalletSend, WalletSendAction};
 
 /// What the Services were asked, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,7 +180,7 @@ struct Scans(Recorder);
 
 impl Observer for Scans {
     fn action_start(&mut self, _: &Execution<'_>, payload: &dyn MessageView) {
-        if let Some(NodeAction::ScanMempool { request }) = payload.downcast_ref::<NodeAction>() {
+        if let Some(WalletSendAction::ScanMempool { request }) = payload.downcast_ref() {
             self.0.get().scans.push(request.rpc_id);
         }
     }
@@ -190,6 +191,7 @@ pub type WalletNode = Harness<NodeState, NodeServices>;
 pub struct Fixture {
     pub node: WalletNode,
     pub mount: Mount<Node>,
+    pub wallet: Mount<WalletSend>,
     pub ledger: Mount<PartialLedgerSync>,
     pub peers: Mount<Peers>,
     pub rec: Recorder,
@@ -252,11 +254,13 @@ pub fn fixture(state: NodeState) -> Fixture {
         .check("wallet send", NodeState::invariants);
     node.store_mut().add_observer(Scans(rec.clone()));
     let mount = node.mount(&root::<Node>());
+    let wallet = node.mount(&root::<Node>().child(WALLET_SEND));
     let ledger = node.mount(&root::<Node>().child(LEDGER));
     let peers = node.mount(&root::<Node>().child(PEERS));
     Fixture {
         node,
         mount,
+        wallet,
         ledger,
         peers,
         rec,
@@ -351,11 +355,13 @@ impl Fixture {
     /// asks for hydration.
     pub fn reach_hydration(&mut self) {
         self.node
-            .dispatch(&self.mount, NodeAction::Start { rpc_id: rpc_id() });
+            .dispatch(&self.wallet, WalletSendAction::Start { rpc_id: rpc_id() });
         let request = self.rec.get().collects.last().unwrap().request.clone();
         let result = page(&request, Vec::new(), 0, 0, true);
-        self.node
-            .dispatch(&self.mount, NodeAction::PersistedPage { request, result });
+        self.node.dispatch(
+            &self.wallet,
+            WalletSendAction::PersistedPage { request, result },
+        );
     }
 
     /// Delivers what the node holds, until nothing is.

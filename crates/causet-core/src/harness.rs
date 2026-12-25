@@ -1,7 +1,7 @@
 //! A single-component transition harness.
 
 use crate::{
-    Action, Backend, BugReport, Component, ComponentContext, ExecMeta, ExecutionId, Payload,
+    Action, Backend, BugReport, Component, ComponentContext, ExecMeta, ExecutionId, Payload, Reads,
     SessionId, Timestamp, bug,
 };
 use std::fmt;
@@ -122,6 +122,8 @@ pub struct Harness<C: Component> {
     pub(super) next_id: u64,
     /// The clock reading the next execution is stamped from.
     pub(super) now: Timestamp,
+    /// What the next reducer is told (`facts`).
+    pub(super) facts: Option<Payload>,
     pub(super) bugs: Vec<BugReport>,
     pub(super) _c: PhantomData<fn() -> C>,
 }
@@ -138,6 +140,7 @@ impl<C: Component> Default for Harness<C> {
             last: 0,
             next_id: 1,
             now: 0,
+            facts: None,
             bugs: Vec::new(),
             _c: PhantomData,
         }
@@ -162,6 +165,17 @@ impl<C: Component> Harness<C> {
     /// Store's clock it may step back; execution times never do.
     pub fn at(&mut self, now: Timestamp) -> &mut Self {
         self.now = now;
+        self
+    }
+
+    /// Supplies the facts of the next reducer to run, as the component's slot
+    /// would compute them. Each reducer has its own: supply them again before
+    /// the next. A refused Action runs no reducer and leaves them.
+    pub fn facts(&mut self, facts: C::Facts) -> &mut Self
+    where
+        C: Reads,
+    {
+        self.facts = Some(Payload::new(facts));
         self
     }
 
@@ -231,9 +245,11 @@ impl<C: Component> Harness<C> {
             next_request: 0,
             emissions: Vec::new(),
         };
+        let mut facts = self.facts.take();
         let ctx = ComponentContext::<C> {
             backend: Backend::Harness(&mut collected),
             state,
+            facts: &mut facts,
             meta: &meta,
             _c: PhantomData,
         };

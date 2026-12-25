@@ -14,6 +14,11 @@ use crate::{BugReport, Category, ExecMeta, ExecutionId, InstanceId, Message, Ori
 pub enum Phase {
     /// An enabling check or a guard.
     Admission,
+    /// A slot computing its child's facts (`SlotBinding::facts`), as the
+    /// child's execution begins. For an inline call it is part of the
+    /// parent's reducer, as its guards are: a fault there is the reducer's,
+    /// and only a bug report names this phase.
+    Facts,
     /// A reducer, or a child it called inline, or a lowerer.
     Reducer,
     /// An Effect handler.
@@ -153,6 +158,20 @@ pub struct InlineCall<'a> {
     pub root_guard_skipped: bool,
 }
 
+/// The facts a slot computed for its child's reducer, which runs next.
+#[derive(Clone, Copy, Debug)]
+pub struct FactsInfo<'a> {
+    /// The child's mount.
+    pub path: &'a Arc<str>,
+    /// The child's mount's identity.
+    pub instance: InstanceId,
+    /// The execution they are for: the child's own, or its parent's when it
+    /// is called inline.
+    pub at: ExecutionId,
+    /// The facts.
+    pub facts: &'a dyn Debug,
+}
+
 /// A payload at start, before its handler consumes it: its `Debug` form,
 /// what logging records for it, and the value itself, read-only, through
 /// `downcast_ref::<T>()` on `dyn MessageView`.
@@ -267,6 +286,10 @@ pub trait Observer: Any + Send {
     /// follows. Its payload is still readable; its kind is read to tell the
     /// observers, and only then.
     fn inline_action(&mut self, _inline: &InlineCall<'_>, _payload: &dyn MessageView) {}
+    /// A component that reads facts (`Reads`) was given these: after its
+    /// `action_start` or `inline_action`, before its reducer. A panic here is
+    /// that boundary's.
+    fn facts(&mut self, _facts: &FactsInfo<'_>) {}
     /// The Store faulted, after the fault was committed.
     fn fault(&mut self, _fault: &FaultInfo<'_>) {}
     /// The bus's depths at the start of a drain.

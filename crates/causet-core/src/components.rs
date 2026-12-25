@@ -4,6 +4,7 @@ use crate::{
     Action, ActionMeta, ActionPort, ComponentContext, ComponentRegistry, Effect, EffectContext,
     EffectMeta, Event, Output, Timestamp,
 };
+use std::fmt::Debug;
 use std::marker::PhantomData;
 
 // ---------------------------------------------------------------------------
@@ -55,6 +56,80 @@ pub trait Component: Sized + 'static {
     /// once per mount when the Registry is built; mistakes are reported by
     /// `freeze`.
     fn register(_r: &mut ComponentRegistry<'_, Self>) {}
+}
+
+/// A component whose reducer reads facts about the rest of the application.
+///
+/// A component sees only its own State. What else a transition depends on (a
+/// sibling's State, the chain's tip) its parent can read, so the slot
+/// computes it: `SlotBinding::facts`, from the parent's State and the Action,
+/// just before each of the component's reducers runs. That holds on every
+/// route, the component's own queued Actions and its Events' included, so
+/// facts are never stale, as a copy carried in a queued Action can be.
+///
+/// The component declares the need with `ComponentRegistry::facts`, and
+/// `freeze` reports a slot and a component that disagree. The reducer takes
+/// the facts with `ComponentContext::take_facts`.
+///
+/// **Facts are inputs, not answers.** They are computed before the reducer
+/// changes anything, so whatever the slot works out from this component's own
+/// State is out of date once the reducer changes that State. Give the
+/// sibling's side of the question (the tip, a flag, a count) and let the
+/// reducer combine it with its State when it is ready to; no other component
+/// can change until the reducer ends, so the sibling's side stays true:
+///
+/// ```
+/// # use causet_core as causet;
+/// # use causet::*;
+/// # #[derive(Debug)] struct Finished(u32);
+/// # impl Message for Finished { const TYPE: &'static str = "worker.finished"; fn kind(&self) -> &'static str { "worker.finished" } }
+/// # impl Action for Finished {}
+/// /// How many jobs the rest of the application allows. Not "may another
+/// /// start?": that depends on what `Finished` is about to change.
+/// #[derive(Debug)]
+/// struct Limit(usize);
+///
+/// struct Worker;
+///
+/// impl Reads for Worker {
+///     type Facts = Limit;
+/// }
+///
+/// # #[derive(Default)] struct WorkerState { running: Vec<u32>, idle: bool }
+/// impl Component for Worker {
+/// #   type State = WorkerState;
+/// #   type Service = ();
+/// #   type Action = Finished;
+/// #   type Effect = Never;
+/// #   type Output = Never;
+/// #   fn handle(_: EffectContext<'_, Self>, effect: Never, _: &EffectMeta) { match effect {} }
+///     fn reduce(mut ctx: ComponentContext<'_, Self>, Finished(job): Finished, _: &ActionMeta) {
+///         let Limit(limit) = ctx.take_facts();
+///         let state = ctx.state_mut();
+///         state.running.retain(|running| *running != job);
+///         state.idle = state.running.len() < limit; // after the change
+///     }
+///
+///     fn register(r: &mut ComponentRegistry<'_, Self>) {
+///         r.facts();
+///     }
+///     // ...
+/// }
+///
+/// let mut state = WorkerState { running: vec![1, 2], idle: false };
+/// Harness::<Worker>::new().facts(Limit(2)).reduce(&mut state, Finished(1));
+/// assert!(state.idle);
+/// ```
+///
+/// **Facts are computed for every admitted Action**, so keep them cheap:
+/// flags, counts, hashes, `Arc` clones. When only some Actions need more,
+/// match on the Action. A look-up that is large, or that needs what the
+/// reducer has just worked out, belongs to the component that holds the data:
+/// send it an Output.
+pub trait Reads: Component {
+    /// What the reducer is told, owned. `Debug`, because observers are shown
+    /// it (`Observer::facts`).
+    type Facts: Debug + Send + 'static;
 }
 
 /// Implemented once per Event type a component accepts.

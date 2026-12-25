@@ -23,8 +23,14 @@
 //! `log(level = "warn", fields(peer, n = count, display(addr)))` chooses what
 //! logging records at start: the level (`trace` to `error`; default `debug`,
 //! or the type's level for its variants) and named fields, by `Debug` unless
-//! written `display(...)`. A `nested` variant delegates both to the inner
-//! message.
+//! written `display(...)`. An enum's fields are logged by each variant that
+//! has them, unless it lists its own (`fields()` for none). A `nested` variant
+//! delegates both to the inner message.
+//!
+//! A log field's value may be any expression over the message's fields, each
+//! in scope as a reference: `fields(seq = frame.seq_no, count = items.len(),
+//! tip = display(block.hash()))`. It needs a name, and is evaluated only when
+//! an observer reads the fields.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
@@ -90,13 +96,53 @@ struct VariantOptions {
 struct LogOptions {
     /// A `LogLevel` variant.
     level: Option<Ident>,
-    fields: Vec<LogField>,
+    /// `None` when `fields(...)` is absent, which `fields()` is not.
+    fields: Option<Vec<LogField>>,
+}
+
+impl LogOptions {
+    fn fields(&self) -> Vec<&LogField> {
+        self.fields.iter().flatten().collect()
+    }
+
+    /// Of an enum's fields, those `variant` has: what a variant without
+    /// `fields(...)` of its own logs.
+    fn shared_with(&self, variant: &Fields) -> Vec<&LogField> {
+        let mut fields = self.fields();
+        fields.retain(|field| {
+            let name = field.value.field(variant);
+            name.is_some() && variant.iter().any(|f| f.ident == name)
+        });
+        fields
+    }
 }
 
 struct LogField {
     name: String,
-    binding: Ident,
+    value: LogValue,
     display: bool,
+}
+
+enum LogValue {
+    /// One of the message's fields, by its name alone.
+    Field(Ident),
+    /// An expression over them; it may be just a field, or a constant.
+    Expr(Expr),
+}
+
+impl LogValue {
+    /// The one field of `fields` it names, if that is all it is.
+    fn field(&self, fields: &Fields) -> Option<Ident> {
+        let ident = match self {
+            Self::Field(ident) => return Some(ident.clone()),
+            Self::Expr(Expr::Path(path)) => path.path.get_ident()?,
+            Self::Expr(_) => return None,
+        };
+        fields
+            .iter()
+            .any(|f| f.ident.as_ref() == Some(ident))
+            .then(|| ident.clone())
+    }
 }
 
 /// `log(level = "...", fields(...))`.
@@ -119,7 +165,15 @@ fn parse_log(meta: ParseNestedMeta<'_>, into: &mut LogOptions) -> syn::Result<()
             };
             into.level = Some(Ident::new(level, lit.span()));
         } else if inner.path.is_ident("fields") {
-            inner.parse_nested_meta(|field| parse_field(field, &mut into.fields))?;
+            let fields = into.fields.get_or_insert_default();
+            let listed;
+            syn::parenthesized!(listed in inner.input.fork());
+            if listed.is_empty() {
+                let _none;
+                syn::parenthesized!(_none in inner.input);
+            } else {
+                inner.parse_nested_meta(|field| parse_field(field, fields))?;
+            }
         } else {
             return Err(inner.error("expected `level` or `fields`"));
         }
@@ -127,7 +181,8 @@ fn parse_log(meta: ParseNestedMeta<'_>, into: &mut LogOptions) -> syn::Result<()
     })
 }
 
-/// `x`, `name = x`, `display(x)`, `name = display(x)` (or `debug(...)`).
+/// `x`, `name = expr`, `display(x)`, `name = display(expr)` (or
+/// `debug(...)`).
 fn parse_field(field: ParseNestedMeta<'_>, into: &mut Vec<LogField>) -> syn::Result<()> {
     let single = |path: &Path| {
         path.get_ident()
@@ -137,43 +192,26 @@ fn parse_field(field: ParseNestedMeta<'_>, into: &mut Vec<LogField>) -> syn::Res
     if field.input.peek(Token![=]) {
         let name = single(&field.path)?.to_string();
         let value: Expr = field.value()?.parse()?;
-        let (binding, display) = match &value {
-            Expr::Path(path) => (single(&path.path)?, false),
-            Expr::Call(call) if call.args.len() == 1 => {
-                let Expr::Path(func) = &*call.func else {
-                    return Err(syn::Error::new_spanned(
-                        &value,
-                        "expected `debug(field)` or `display(field)`",
-                    ));
+        let (value, display) = match value {
+            Expr::Call(mut call) if call.args.len() == 1 => {
+                let wrapper = match &*call.func {
+                    Expr::Path(func) => func.path.get_ident().map(Ident::to_string),
+                    _ => None,
                 };
-                let display = match single(&func.path)?.to_string().as_str() {
-                    "debug" => false,
-                    "display" => true,
-                    _ => {
-                        return Err(syn::Error::new_spanned(
-                            &value,
-                            "expected `debug(field)` or `display(field)`",
-                        ));
+                match wrapper.as_deref() {
+                    Some(form @ ("debug" | "display")) => {
+                        let display = form == "display";
+                        let arg = call.args.pop().expect("one argument").into_value();
+                        (arg, display)
                     }
-                };
-                let Expr::Path(arg) = &call.args[0] else {
-                    return Err(syn::Error::new_spanned(
-                        &call.args[0],
-                        "expected a field name",
-                    ));
-                };
-                (single(&arg.path)?, display)
+                    _ => (Expr::Call(call), false),
+                }
             }
-            _ => {
-                return Err(syn::Error::new_spanned(
-                    &value,
-                    "expected a field name, `debug(field)` or `display(field)`",
-                ));
-            }
+            value => (value, false),
         };
         into.push(LogField {
             name,
-            binding,
+            value: LogValue::Expr(value),
             display,
         });
     } else if field.input.peek(syn::token::Paren) {
@@ -186,7 +224,7 @@ fn parse_field(field: ParseNestedMeta<'_>, into: &mut Vec<LogField>) -> syn::Res
             let binding = single(&inner.path)?;
             into.push(LogField {
                 name: binding.to_string(),
-                binding,
+                value: LogValue::Field(binding),
                 display,
             });
             Ok(())
@@ -195,26 +233,37 @@ fn parse_field(field: ParseNestedMeta<'_>, into: &mut Vec<LogField>) -> syn::Res
         let binding = single(&field.path)?;
         into.push(LogField {
             name: binding.to_string(),
-            binding,
+            value: LogValue::Field(binding),
             display: false,
         });
     }
     Ok(())
 }
 
-/// The visitor calls for `fields`, and the pattern bindings they need.
-fn log_calls(fields: &[LogField], krate: &Path) -> (Vec<Ident>, Tokens) {
+/// The visitor calls for `log`, and the pattern bindings they need: the
+/// fields named, or all of `fields` when an expression may use any.
+fn log_calls(log: &[&LogField], fields: &Fields, krate: &Path) -> (Vec<Ident>, Tokens) {
     let mut bindings: Vec<Ident> = Vec::new();
+    if log.iter().any(|f| f.value.field(fields).is_none()) {
+        bindings.extend(fields.iter().filter_map(|f| f.ident.clone()));
+    }
     let mut calls = Vec::new();
-    for field in fields {
-        if !bindings.contains(&field.binding) {
-            bindings.push(field.binding.clone());
-        }
-        let (name, binding) = (&field.name, &field.binding);
+    for field in log {
+        let name = &field.name;
+        let value = match (field.value.field(fields), &field.value) {
+            (Some(binding), _) => {
+                if !bindings.contains(&binding) {
+                    bindings.push(binding.clone());
+                }
+                quote!(#binding)
+            }
+            (None, LogValue::Expr(expr)) => quote!(&(#expr)),
+            (None, LogValue::Field(_)) => unreachable!("a field is its own name"),
+        };
         calls.push(if field.display {
-            quote!(#krate::__derive::FieldVisitor::display(__causet_visitor, #name, #binding);)
+            quote!(#krate::__derive::FieldVisitor::display(__causet_visitor, #name, #value);)
         } else {
-            quote!(#krate::__derive::FieldVisitor::debug(__causet_visitor, #name, #binding);)
+            quote!(#krate::__derive::FieldVisitor::debug(__causet_visitor, #name, #value);)
         });
     }
     (bindings, quote!(#(#calls)*))
@@ -265,7 +314,7 @@ fn variant_options(attrs: &[Attribute]) -> syn::Result<VariantOptions> {
             "a variant is either `nested` or has a `kind`, not both",
         ));
     }
-    if options.nested && (options.log.level.is_some() || !options.log.fields.is_empty()) {
+    if options.nested && (options.log.level.is_some() || options.log.fields.is_some()) {
         return Err(syn::Error::new(
             Span::call_site(),
             "a `nested` variant logs as its inner message: no `log`",
@@ -312,9 +361,9 @@ fn expand(input: &DeriveInput, category: &str) -> syn::Result<Tokens> {
     let kind = match &input.data {
         Data::Struct(data) => {
             log_level = level_of(&None);
-            if !options.log.fields.is_empty() {
+            if !options.log.fields().is_empty() {
                 named_only(&data.fields, &input.ident)?;
-                let (bindings, calls) = log_calls(&options.log.fields, &krate);
+                let (bindings, calls) = log_calls(&options.log.fields(), &data.fields, &krate);
                 log_fields = Some(quote!(let Self { #(#bindings,)* .. } = self; #calls));
             }
             let kind = options.kind.clone().unwrap_or_else(|| ty.clone());
@@ -327,11 +376,20 @@ fn expand(input: &DeriveInput, category: &str) -> syn::Result<Tokens> {
                     "a type-level `kind` applies to structs; give enum variants `kind`, or set `prefix`",
                 ));
             }
-            if !options.log.fields.is_empty() {
-                return Err(syn::Error::new_spanned(
-                    &input.ident,
-                    "an enum's log fields go on its variants",
-                ));
+            for field in options.log.fields() {
+                let shared = |v: &syn::Variant| {
+                    let shared = options.log.shared_with(&v.fields);
+                    shared.iter().any(|f| std::ptr::eq(*f, field))
+                };
+                if !data.variants.iter().any(shared) {
+                    return Err(syn::Error::new_spanned(
+                        &input.ident,
+                        format!(
+                            "no variant has the enum's log field `{}`; expressions go on the variants",
+                            field.name
+                        ),
+                    ));
+                }
             }
             if data.variants.is_empty() {
                 quote!(match *self {})
@@ -375,12 +433,16 @@ fn expand(input: &DeriveInput, category: &str) -> syn::Result<Tokens> {
                         any_level |= level.is_some();
                         let level = level.unwrap_or_else(|| debug_level.clone());
                         level_arms.push(quote!(#pattern => #level));
-                        if variant_options.log.fields.is_empty() {
+                        let logged = match &variant_options.log.fields {
+                            Some(_) => variant_options.log.fields(),
+                            None => options.log.shared_with(&variant.fields),
+                        };
+                        if logged.is_empty() {
                             field_arms.push(quote!(#pattern => {}));
                         } else {
                             named_only(&variant.fields, variant)?;
                             any_fields = true;
-                            let (bindings, calls) = log_calls(&variant_options.log.fields, &krate);
+                            let (bindings, calls) = log_calls(&logged, &variant.fields, &krate);
                             field_arms
                                 .push(quote!(Self::#ident { #(#bindings,)* .. } => { #calls }));
                         }
@@ -410,7 +472,8 @@ fn expand(input: &DeriveInput, category: &str) -> syn::Result<Tokens> {
         log_level.map(|body| quote!(fn log_level(&self) -> #krate::__derive::LogLevel { #body }));
     let log_fields = log_fields.map(|body| {
         quote! {
-            #[allow(unused_variables)]
+            // An expression has every field in scope, used or not.
+            #[allow(unused_variables, deprecated)]
             fn log_fields(&self, __causet_visitor: &mut dyn #krate::__derive::FieldVisitor) { #body }
         }
     });

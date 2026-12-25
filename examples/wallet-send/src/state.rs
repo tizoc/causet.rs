@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 
-use causet::RequestId;
+use causet::{Pending, RequestId};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
@@ -178,6 +178,22 @@ pub(crate) enum MempoolTransition {
     },
 }
 
+/// An answer a send waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Awaited {
+    pub rpc_id: RpcId,
+    pub answer: Answer,
+}
+
+/// Which answer, by the attempt it answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Answer {
+    /// The next persisted page of a collection attempt.
+    Page(RequestId),
+    /// The proof of an attempt.
+    Proof(RequestId),
+}
+
 /// Deterministic correlation for the asynchronous wallet-send lifecycle.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalletSendState {
@@ -186,6 +202,9 @@ pub struct WalletSendState {
     rpc_by_owner: BTreeMap<Owner, RpcId>,
     mempool_scan_ready: BTreeSet<RpcId>,
     last_mempool_scan_rpc: Option<RpcId>,
+    /// A deadline for every page and proof out, by the deadline's own ID:
+    /// armed with the request, cleared by its answer or with the work.
+    deadlines: Pending<Awaited>,
 }
 
 impl WalletSendState {
@@ -492,9 +511,40 @@ impl WalletSendState {
         true
     }
 
+    /// `rpc_id` now waits for `answer`, until `deadline`.
+    pub(crate) fn await_answer(&mut self, deadline: RequestId, rpc_id: RpcId, answer: Answer) {
+        self.deadlines.insert(deadline, Awaited { rpc_id, answer });
+    }
+
+    /// An awaited answer came: its deadline goes, and fires stale.
+    pub(crate) fn answered(&mut self, answer: Answer) {
+        self.deadlines.retain(|_, awaited| awaited.answer != answer);
+    }
+
+    /// A deadline fired: the send that still waits on its answer, if any.
+    /// None if the answer came in time, or its attempt has ended since.
+    pub(crate) fn expired(&mut self, deadline: RequestId) -> Option<RpcId> {
+        let awaited = self.deadlines.take(deadline)?;
+        self.awaits(awaited).then_some(awaited.rpc_id)
+    }
+
+    /// Whether the attempt that asked for this answer is still going.
+    fn awaits(&self, Awaited { rpc_id, answer }: Awaited) -> bool {
+        match answer {
+            Answer::Page(attempt) => self.collection(rpc_id, attempt).is_some(),
+            Answer::Proof(attempt) => self.is_proving(rpc_id, attempt),
+        }
+    }
+
+    /// The answers waited for.
+    pub fn awaited(&self) -> impl Iterator<Item = &Awaited> + '_ {
+        self.deadlines.values()
+    }
+
     pub(crate) fn cancel(&mut self, rpc_id: RpcId) -> bool {
         let had_pending = self.pending.remove(&rpc_id).is_some();
         let had_owner = self.owner_by_rpc.contains_key(&rpc_id);
+        self.deadlines.retain(|_, awaited| awaited.rpc_id != rpc_id);
         self.mempool_scan_ready.remove(&rpc_id);
         self.release_owner(rpc_id);
         had_pending || had_owner
@@ -516,9 +566,13 @@ impl WalletSendState {
 
     /// The structural invariants the lifecycle relies on: the two
     /// reservation maps are each other's inverse, so an owner has at most one send; every send in
-    /// progress holds its owner; and only an RPC collecting from the mempool
-    /// is ready for a mempool scan.
+    /// progress holds its owner; only an RPC collecting from the mempool is
+    /// ready for a mempool scan; and every deadline is for an answer still
+    /// waited for.
     pub fn invariants(&self) -> Result<(), String> {
+        if let Some(leaked) = self.awaited().find(|awaited| !self.awaits(**awaited)) {
+            return Err(format!("a deadline outlived its answer: {leaked:?}"));
+        }
         for (rpc_id, owner) in &self.owner_by_rpc {
             if self.rpc_by_owner.get(owner) != Some(rpc_id) {
                 return Err(format!(

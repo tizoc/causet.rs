@@ -71,7 +71,8 @@
 //!   the derives below;
 //! - [`Component`]: State, Service, messages, and the functions that handle
 //!   them, with child slots ([`Child`]) bound in
-//!   [`register`](Component::register);
+//!   [`register`](Component::register); [`Reads`], for a component that
+//!   needs to know something of the rest of the application;
 //! - [`Store`], which runs it: [`Store::start`] registers the root
 //!   component and starts a Store with an Event bus of its own, and
 //!   [`Store::mount`] resolves a [`Path`] into the [`Mount`] to address;
@@ -172,9 +173,9 @@ pub use causet_core::{
     Component, ComponentContext, ComponentEmitter, ComponentRegistry, Disabled, DispatchError,
     DispatchOutcome, Effect, EffectContext, EffectMeta, Emission, Event, EventMeta, EventSink,
     ExecMeta, ExecutionId, Harness, InstanceId, Lens, LogLevel, LowerFn, ManualClock, Message,
-    Mount, Never, Origin, Output, Path, Pending, Problem, Protocol, RegistrationError, Registry,
-    Reply, RequestId, ResolveError, SendError, SessionId, SlotBinding, Store, StoreOptions,
-    SystemClock, Timer, TimerFired, Timestamp, bug_condition, lens, no_effects, root,
+    Mount, Never, Origin, Output, Path, Pending, Problem, Protocol, Reads, RegistrationError,
+    Registry, Reply, RequestId, ResolveError, SendError, SessionId, SlotBinding, Store,
+    StoreOptions, SystemClock, Timer, TimerFired, Timestamp, bug_condition, lens, no_effects, root,
 };
 /// The derives share their traits' names; they live in the macro namespace.
 pub use causet_derive::{Action, Effect, Event, Output};
@@ -187,9 +188,9 @@ pub use causet_core::__derive;
 /// observers (`Logger`, `Stats`).
 pub mod observers {
     pub use causet_core::{
-        Boundary, BugLog, BugPlace, BugReport, BusDepths, Category, Execution, FaultInfo,
-        FieldVisitor, InlineCall, InlineEntry, MessageView, Observer, Phase, Refusal, RefusalEntry,
-        RefusedBy, SentFrom, TraceEntry, TraceLog, set_bug_hook,
+        Boundary, BugLog, BugPlace, BugReport, BusDepths, Category, Execution, FactsInfo,
+        FaultInfo, FieldVisitor, InlineCall, InlineEntry, MessageView, Observer, Phase, Refusal,
+        RefusalEntry, RefusedBy, SentFrom, TraceEntry, TraceLog, set_bug_hook,
     };
     pub use causet_observers::*;
 }

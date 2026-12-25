@@ -19,9 +19,9 @@ mod timer;
 pub use bug::{BugPlace, BugReport, report_bug, set_bug_hook};
 pub use clock::{Clock, ClockOffset, ManualClock, SystemClock};
 pub use observe::{
-    Boundary, BugLog, BusDepths, Execution, FaultInfo, FieldVisitor, InlineCall, InlineEntry,
-    LogLevel, MessageView, Observer, Phase, Refusal, RefusalEntry, RefusedBy, SentFrom, TraceEntry,
-    TraceLog,
+    Boundary, BugLog, BusDepths, Execution, FactsInfo, FaultInfo, FieldVisitor, InlineCall,
+    InlineEntry, LogLevel, MessageView, Observer, Phase, Refusal, RefusalEntry, RefusedBy,
+    SentFrom, TraceEntry, TraceLog,
 };
 use observe::{ViewFn, view_as};
 use payload::Payload;
@@ -36,7 +36,7 @@ mod messages;
 pub use messages::{Action, Effect, Event, Message, Never, Output};
 
 mod components;
-pub use components::{Adapts, Child, Component, Lens};
+pub use components::{Adapts, Child, Component, Lens, Reads};
 
 mod metadata;
 pub use metadata::{ActionMeta, Category, ChildOutcome, EffectMeta, EventMeta, ExecMeta, Origin};
@@ -65,11 +65,11 @@ pub use bus::{
 };
 
 mod protocol;
-use protocol::ProtocolDefs;
 pub use protocol::{
     ComponentRegistry, LowerFn, Mount, Path, Problem, Protocol, RegistrationError, Registry,
     ResolveError, SlotBinding, root,
 };
+use protocol::{ErasedFacts, ProtocolDefs};
 
 mod store;
 use store::Core;

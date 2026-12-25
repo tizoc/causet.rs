@@ -64,6 +64,18 @@ inputs, and then wait again. A host that also limits elapsed drain time can
 call `drain_events(1)` in its own bounded loop. Waiting adds no scheduler
 execution and changes no ordering or admission rules.
 
+## Changing Services between inputs
+
+`store.services_mut()` gives the host the application's Services between root
+inputs: to take a receiver out, hand over a request, or shut down. No handler
+sees a Service change under it, since an execution holds the Store. It works
+on a faulted Store too.
+
+An Event a Service sends from there follows the lane rules above: it takes
+the Store lane only on the thread that last ran a root input. On a Store that
+has run nothing yet, or has just moved, it takes the bounded worker lane and
+can be refused as full.
+
 ## Host-driven timers and WebAssembly
 
 Native applications can use `Timer::new()` for a background timer thread.
