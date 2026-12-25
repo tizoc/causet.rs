@@ -36,8 +36,9 @@ jobs:
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
 
+  # Only compiles, and no dependency has C code: no Apple or Android SDK.
   mobile:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         target: [aarch64-apple-ios-sim, aarch64-linux-android]
