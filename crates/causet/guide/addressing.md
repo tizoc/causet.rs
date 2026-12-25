@@ -241,3 +241,132 @@ assert_eq!(store.state().sender.sent, [7]);
 assert_eq!(store.state().sender.refused, [7]);
 assert_eq!(store.state().balance, 3);
 ```
+
+<!-- snippet: facts -->
+```
+use causet::*;
+
+/// Runs jobs, as many at once as the application allows.
+struct Worker;
+
+#[derive(Debug, Default)]
+struct WorkerState {
+    waiting: Vec<u32>,
+    running: Vec<u32>,
+}
+
+#[derive(Debug, Action)]
+#[causet(type = "worker.action")]
+enum WorkerAction { Add { job: u32 }, Finish { job: u32 } }
+
+#[derive(Debug, Output)]
+#[causet(type = "worker.output", kind = "worker.done")]
+struct Done { job: u32 }
+
+/// What the worker is told: a setting its parent keeps.
+#[derive(Debug)]
+struct Limit(usize);
+
+impl Reads for Worker {
+    type Facts = Limit;
+}
+
+impl Component for Worker {
+    type State = WorkerState;
+    type Action = WorkerAction;
+    type Output = Done;
+    no_effects!();
+
+    fn reduce(mut ctx: ComponentContext<'_, Self>, action: WorkerAction, _: &ActionMeta) {
+        let Limit(limit) = ctx.take_facts();
+        let state = ctx.state_mut();
+        let done = match action {
+            WorkerAction::Add { job } => { state.waiting.push(job); None }
+            WorkerAction::Finish { job } => { state.running.retain(|j| *j != job); Some(Done { job }) }
+        };
+        // The limit is the parent's; how many run now, only the worker knows.
+        while state.running.len() < limit && !state.waiting.is_empty() {
+            state.running.push(state.waiting.remove(0));
+        }
+        if let Some(done) = done {
+            ctx.into_emitter().emit_output(done);
+        }
+    }
+
+    fn register(r: &mut ComponentRegistry<'_, Self>) {
+        r.facts(); // so freezing checks that every slot binds them
+    }
+}
+
+/// Keeps the jobs done. It knows nothing of the worker.
+struct History;
+
+#[derive(Debug, Action)]
+#[causet(type = "history.action", kind = "history.record")]
+struct Record { job: u32 }
+
+impl Component for History {
+    type State = Vec<u32>;
+    type Action = Record;
+    type Output = Never;
+    no_effects!();
+
+    fn reduce(mut ctx: ComponentContext<'_, Self>, Record { job }: Record, _: &ActionMeta) {
+        ctx.state_mut().push(job);
+    }
+}
+
+struct App;
+
+const WORKER: Child<App, Worker> = Child::new("worker");
+const HISTORY: Child<App, History> = Child::new("history");
+
+#[derive(Default)]
+struct AppState { limit: usize, worker: WorkerState, history: Vec<u32> }
+
+#[derive(Debug, Action)]
+#[causet(type = "app.action")]
+enum AppAction { SetLimit { limit: usize } }
+
+impl Component for App {
+    type State = AppState;
+    type Action = AppAction;
+    type Output = Never;
+    no_effects!();
+
+    fn reduce(mut ctx: ComponentContext<'_, Self>, action: AppAction, _: &ActionMeta) {
+        let AppAction::SetLimit { limit } = action;
+        ctx.state_mut().limit = limit;
+    }
+
+    fn register(r: &mut ComponentRegistry<'_, Self>) {
+        r.child(WORKER, lens!(AppState => worker))
+            .facts(|app, _, _| Limit(app.limit))
+            // The history acts on it, and the parent has nothing to decide.
+            .on_output(|_, Done { job }, port| port.to_child(HISTORY, Record { job }))
+            .bind();
+        r.child(HISTORY, lens!(AppState => history)).bind();
+    }
+}
+
+let state = AppState { limit: 1, ..AppState::default() };
+let (mut store, _sink) = Store::start::<App>(state, (), StoreOptions::default()).unwrap();
+let app = store.mount(&root::<App>()).unwrap();
+let worker = store.mount(&root::<App>().child(WORKER)).unwrap();
+
+for job in [1, 2, 3] {
+    store.dispatch_to(&worker, WorkerAction::Add { job }).unwrap();
+}
+assert_eq!(store.state().worker.running, [1]);
+store.dispatch_to(&app, AppAction::SetLimit { limit: 2 }).unwrap();
+store.dispatch_to(&worker, WorkerAction::Finish { job: 1 }).unwrap();
+assert_eq!(store.state().worker.running, [2, 3]);
+assert_eq!(store.state().history, [1]);
+
+// Alone, under a harness, the test says what the facts are.
+let mut harness = Harness::<Worker>::new();
+harness.facts(Limit(0));
+let mut state = WorkerState::default();
+harness.reduce(&mut state, WorkerAction::Add { job: 1 });
+assert_eq!((state.waiting.as_slice(), state.running.len()), (&[1][..], 0));
+```

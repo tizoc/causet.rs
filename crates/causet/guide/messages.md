@@ -95,6 +95,52 @@ assert_eq!(unlock.log_level(), LogLevel::Warn);
 assert_eq!(DoorSensor { ajar: true, battery: 80 }.log_level(), LogLevel::Trace);
 ```
 
+<!-- snippet: log-values -->
+```
+use std::fmt::{Debug, Display};
+
+use causet::observers::FieldVisitor;
+use causet::{Action, Message};
+
+/// `peer` for every variant that has one and lists no fields of its own.
+#[derive(Debug, Action)]
+#[causet(type = "sync.action", log(fields(peer)))]
+enum SyncAction {
+    Lost { peer: u32 },
+    /// How many blocks came, rather than all of them.
+    #[causet(log(fields(peer, count = blocks.len(), version = 2)))]
+    Received { peer: u32, blocks: Vec<u64> },
+    /// None at all.
+    #[causet(log(fields()))]
+    Ping { peer: u32 },
+    Tick,
+}
+
+/// What an observer such as the logger is.
+#[derive(Default)]
+struct Fields(Vec<String>);
+
+impl FieldVisitor for Fields {
+    fn debug(&mut self, name: &'static str, value: &dyn Debug) {
+        self.0.push(format!("{name}={value:?}"));
+    }
+    fn display(&mut self, name: &'static str, value: &dyn Display) {
+        self.0.push(format!("{name}={value}"));
+    }
+}
+
+let fields = |action: SyncAction| {
+    let mut fields = Fields::default();
+    action.log_fields(&mut fields);
+    fields.0
+};
+assert_eq!(fields(SyncAction::Lost { peer: 7 }), ["peer=7"]);
+let received = SyncAction::Received { peer: 7, blocks: vec![1, 2] };
+assert_eq!(fields(received), ["peer=7", "count=2", "version=2"]);
+assert!(fields(SyncAction::Ping { peer: 7 }).is_empty());
+assert!(fields(SyncAction::Tick).is_empty());
+```
+
 <!-- snippet: nested -->
 ```
 use causet::{Action, LogLevel, Message};
